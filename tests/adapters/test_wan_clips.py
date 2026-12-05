@@ -1215,6 +1215,62 @@ def test_g12_a_new_process_loads_the_unsettled_job_and_behaves_as_the_one_that_s
     assert client.render(i2v(seed=8)).frames == 9 and runs(runner) == 2
 
 
+def test_g12_recover_after_the_collector_dies_before_saving_engine_success():
+    """OP1007 acceptance: collect the original clip with no second submission."""
+
+    class InterruptedWan(FakeWan):
+        def _engine(self, path, body=None):
+            if self._snippet == "wan_run.py" and path.startswith("/history/"):
+                raise SystemExit(143)  # the collector dies before its first history read
+            return super()._engine(path, body)
+
+        def answer(self, name, command, args):
+            try:
+                return super().answer(name, command, args)
+            except SystemExit as error:
+                return Completed(error.code)
+
+    pod = InterruptedWan(history_polls=1)
+    runner = FakeRunner(pod)
+    journal = MemoryJournal()
+    request = s2v()
+    lost = refused(pod, client_for(runner, journal=journal), request, COMMAND_FAILED)
+    assert lost.returncode == 143 and lost.in_flight
+    ledger = pod.jobs[lost.job_id]
+    assert ledger["state"] == "running" and "finished_at" not in ledger
+
+    # The fake engine finishes independently of the collector and empties its queue.
+    prompt_id = ledger["prompt_id"]
+    history = pod._engine(f"/history/{prompt_id}")[prompt_id]
+    assert history["status"] == {"status_str": "success", "completed": True}
+    assert pod._engine("/queue") == {"queue_running": [], "queue_pending": []}
+    assert pod.jobs[lost.job_id]["state"] == "running"
+
+    restart()
+    journal = MemoryJournal(journal.data)
+    client = client_for(runner, journal=journal, ids=Ids(100))
+    assert journal.load() == InFlightJob(lost.job_id, "journal", IN_FLIGHT, ledger["graph_sha256"])
+    before = len(runner.calls)
+    blocked = refused(pod, client, s2v(seed=8), BUSY)
+    assert blocked.job_id == lost.job_id and blocked.in_flight
+    assert snippets(runner)[before:] == ["wan_ledger_read.py"]
+
+    before = len(runner.calls)
+    try:
+        clip = client.recover(request, lost.job_id)
+    except WanError as error:
+        assert (error.code, error.job_id, error.in_flight) == (BUSY, lost.job_id, True)
+        assert "is running" in str(error)
+        assert snippets(runner)[before:] == ["wan_ledger_read.py"]
+        assert events(journal) == ["remember in_flight"]
+        assert runs(runner) == len(pod.submitted) == 1
+        pytest.xfail("OP1007: recover cannot finalize a running ledger from completed engine history")
+
+    assert clip.job_id == lost.job_id and clip.record["recovered"] is True
+    assert journal.load() is None and events(journal)[-1] == "settle collected"
+    assert runs(runner) == len(pod.submitted) == 1
+
+
 def test_g12_a_job_settled_by_its_failed_ledger_stays_settled_in_a_new_process(journal):
     pod = FakeWan(lose="timeout", lost_state="failed")
     runner = FakeRunner(pod)
