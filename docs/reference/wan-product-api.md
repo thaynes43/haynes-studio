@@ -111,6 +111,24 @@ served bounded, suffix and open-ended ranges with 206. The ingress rule excludes
    unsatisfiable range. It returns 409 `result_unavailable` before success.
    The client validates decode, dimensions and duration for its build stage.
 
+### Keep the legacy collector running
+
+For [legacy `WanClipClient` jobs](legacy-adapters.md#wan-clip-clients-story-842), run the
+whole submit-and-collect script in a detached `tmux` session on the producer
+host. For example, start it with
+`tmux new-session -d -s wan-collect 'bash /path/to/producer-wrapper.sh'`. Have the
+wrapper write stdout, stderr and the exit status to the private job directory.
+Use separate, short tool calls to read those files. Keep the producer session
+alive through ledger finalization and clip validation, so a log read timing out
+leaves the collector running.
+
+If the collector exits before collection, keep the original request, job ID
+and `FileJournal` path. Read `GET /videos/{job_id}`. Once it says `succeeded`,
+call `WanClipClient.recover(request, job_id)` with the same journal to fetch and
+validate the clip. A ledger that still says `running` blocks recovery even when
+`/v1/ready` shows both lanes idle. Report that job to the Wan service owner and
+preserve the journal for inspection.
+
 ## Request fields and profiles
 
 All job types require `profile`, `prompt`, `seed` and `story`. Use a full
